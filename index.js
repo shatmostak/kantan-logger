@@ -3,10 +3,13 @@
  * @author     Will Shostak <william.shostak@gmail.com> - Matt Shostak <matthewpshostak@gmail.com>
  * @license    ISC License
  */
-const axios = require('axios')
 const fs = require('fs')
 const path = require('path')
+const util = require('util')
+const axios = require('axios')
 const dateformat = require('dateformat')
+
+const toStderr = (...args) => process.stderr.write(`${util.format(...args)}\n`)
 
 // Proxy handler enables dynamic log level methods (e.g., logger.custom() -> logger.log())
 const handler = {
@@ -14,7 +17,7 @@ const handler = {
     if (typeof target[propKey] === 'undefined') {
       target[propKey] = target.log
     }
-    return target[propKey].bind(target)
+    return typeof target[propKey] === 'function' ? target[propKey].bind(target) : target[propKey]
   }
 }
 
@@ -32,7 +35,8 @@ class Kantan {
     prettyText = true,
     showMemoryUsage = false,
     echoToConsole = false,
-    useJSON = false
+    useJSON = true,
+    validateConfig = true
   } = {}) {
     this.title = title
     this.location = location
@@ -47,6 +51,7 @@ class Kantan {
     this.showMemoryUsage = showMemoryUsage
     this.echoToConsole = echoToConsole
     this.useJSON = useJSON
+    this.validateConfig = validateConfig
     this.paused = false
     this.queue = []
     this.backQueue = []
@@ -61,8 +66,12 @@ class Kantan {
       : `${this.dateStampString} ${this.timeStampString}`
     this.timeStamp = dateformat(this.now, this.timeStampString)
 
-    // Build log paths
-    this.logPath = path.join(`${path.dirname(require.main.filename)}/${location}${directory}`)
+    // An ES module entry leaves require.main undefined
+    // (https://nodejs.org/api/modules.html#accessing-the-main-module)
+    const entry = (require.main && require.main.filename) || process.argv[1] || ''
+    const base = entry ? path.dirname(entry) : process.cwd()
+
+    this.logPath = path.join(`${base}/${location}${directory}`)
     this.logPathWithDate = useDateDirectories
       ? path.join(`${this.logPath}/${this.dateStamp}`)
       : this.logPath
@@ -82,7 +91,7 @@ class Kantan {
         this.pruneOldEntries(this.logPath, cutoffMs)
       } catch (e) {
         if (this.echoToConsole) {
-          console.error('removeOldLogs error:', e)
+          toStderr('removeOldLogs error:', e)
         }
       }
     }
@@ -95,13 +104,12 @@ class Kantan {
       entries = fs.readdirSync(dir, { withFileTypes: true })
     } catch (e) {
       if (this.echoToConsole) {
-        console.error(`pruneOldEntries: readdir failed for ${dir}: ${e.message}`)
+        toStderr(`pruneOldEntries: readdir failed for ${dir}: ${e.message}`)
       }
     }
 
     const currentDateDirAbs = path.resolve(this.logPathWithDate)
 
-    // eslint-disable-next-line no-restricted-syntax
     for (const entry of entries) {
       const full = path.join(dir, entry.name)
       const fullAbs = path.resolve(full)
@@ -140,7 +148,7 @@ class Kantan {
             this.pruneOldEntries(fullAbs, cutoffMs)
             try {
               fs.rmdirSync(fullAbs)
-            } catch (_) {
+            } catch {
               // not empty or in use; keep
             }
           }
@@ -155,7 +163,7 @@ class Kantan {
       }
 
       if (toConsole && this.echoToConsole) {
-        console.error(toConsole)
+        toStderr(toConsole)
       }
     }
   }
@@ -186,9 +194,7 @@ class Kantan {
   // Process all queued log entries
   appendToLogs() {
     while (this.queue.length) {
-      const {
-        logTitle, logText, logObject, logArgs
-      } = this.queue.shift()
+      const { logTitle, logText, logObject, logArgs } = this.queue.shift()
       const useJSON = this.useJSON && logObject
       const ext = useJSON ? 'jsonl' : 'log'
       const filePath = path.join(`${this.logPathWithDate}/${logTitle}.${ext}`)
@@ -240,7 +246,7 @@ class Kantan {
 
           this.webhook(params).catch(err => {
             if (this.echoToConsole) {
-              console.error('Webhook failed:', err)
+              toStderr('Webhook failed:', err)
             }
           })
         }
@@ -297,10 +303,106 @@ class Kantan {
     return { logText, logTitle }
   }
 
+  // Warn (never throw) when a config will silently mis-file logs in a log ingester that reads
+  // *.jsonl files and dated paths. Non-fatal by design: a logger must never crash its app.
+  // Opt out per-instance with validateConfig:false.
+  warnOnConfig() {
+    if (!this.validateConfig) {
+      return
+    }
+    const warn = m => toStderr(`[kantan-logger] ${m}`)
+    if (!this.useJSON) {
+      warn(
+        'useJSON:false writes ".log" — log ingesters that read only "*.jsonl" never pick these logs up. Set useJSON:true for an observable app.'
+      )
+    }
+    if (this.useDateDirectories === false && this.useTimeInTitle === true) {
+      warn(
+        'useDateDirectories:false + useTimeInTitle:true puts the date mid-filename ("<title> <date> <time>"), which a log ingester files as a rolling log, not a dated run. Use useDateDirectories:true for dated runs, or useTimeInTitle:false with a "[env]" tag in the title for a continuous log.'
+      )
+    }
+    if (
+      this.useDateDirectories === false &&
+      this.useTimeInTitle === false &&
+      !/\[[^\]]+\]/.test(this.title)
+    ) {
+      warn(
+        'a continuous log (useDateDirectories:false) needs a "[env]" tag in its title (e.g. "MyApp [production]") to tell it apart from an object-named run.'
+      )
+    }
+    if (!String(this.title).trim()) {
+      warn(
+        'empty title -> blank "channel" label and an unnamed log file; set a title to identify this stream.'
+      )
+    }
+  }
+
+  // Emit an audit completion record: the structured line a log ingester keys object search and health on.
+  // Required: Success, Item (the object id), ItemType_ID. App_ID is required for node-red apps.
+  // Extra fields pass through. Warn-only on gaps (never throws - must not crash a run mid-item).
+  audit(record = {}) {
+    if (this.validateConfig) {
+      const missing = ['Success', 'Item', 'ItemType_ID'].filter(k => {
+        const v = record[k]
+        return (
+          v === undefined ||
+          (typeof v === 'object' && !v) ||
+          (k === 'Item' && String(v).trim() === '')
+        )
+      })
+      if (missing.length) {
+        toStderr(
+          `[kantan-logger] audit() is missing ${missing.join(', ')} - audit records are keyed on Item + ItemType_ID + Success.`
+        )
+      }
+      if (!this.useJSON) {
+        toStderr(
+          '[kantan-logger] audit() needs useJSON:true - audit fields survive only in JSONL; a .log line drops them and is not ingested.'
+        )
+      }
+    }
+    const { logTitle } = this.setLogTitleText(['AUDIT:'])
+    const logObject = {
+      ...record,
+      level: 'audit',
+      time: this.useJSON ? new Date().getTime() : dateformat(new Date(), this.logTextString),
+      channel: this.title
+    }
+    this.pushToQueue({
+      logTitle,
+      logText: `AUDIT: ${JSON.stringify(record)}`,
+      logObject,
+      logArgs: [record]
+    })
+  }
+
+  // Batch runs bracket with two ItemType 16 markers sharing one Item (the run id): a start and a
+  // finish. Two markers = a completed run; only a start = unfinished (not failed). A failed run is
+  // one whose finish reports Success:false.
+  auditBatchStart(runId, extra = {}) {
+    this.audit({
+      ItemType_ID: 16,
+      Item: runId,
+      Success: true,
+      ...extra
+    })
+  }
+
+  auditBatchEnd(runId, { Success = true, ...extra } = {}) {
+    this.audit({
+      ItemType_ID: 16,
+      Item: runId,
+      Success,
+      ...extra
+    })
+  }
+
   // Factory method to create new logger instances
   // eslint-disable-next-line class-methods-use-this
   create(options) {
-    return new Proxy(new Kantan(options), handler)
+    const instance = new Kantan(options)
+    instance.warnOnConfig()
+    return new Proxy(instance, handler)
   }
 
   // Ensure log directory exists
@@ -315,7 +417,7 @@ class Kantan {
   getCircularReplacer() {
     const seen = new WeakSet()
     return (key, value) => {
-      if (typeof value === 'object' && value !== null) {
+      if (typeof value === 'object' && value) {
         if (seen.has(value)) {
           return
         }

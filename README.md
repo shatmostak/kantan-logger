@@ -46,12 +46,31 @@ daysTillDelete | 7 | *Number of days of logs to keep before deletion*
 prettyJSON | true | *Prettify JSON output in log entries*
 prettyText | true | *Formats text output without extra string literal quotes*
 echoToConsole | false | *Echoes logs to the console*
-useJSON | false | *When true, writes each log entry as a full JSON object in a newline‑delimited JSON file (extension: .jsonl)*
+useJSON | true | *Writes each log entry as a full JSON object in a newline‑delimited JSON file (extension: .jsonl). Defaults true so log ingesters that read only `*.jsonl` pick the logs up; set false only for local logs (.log) that are not ingested.*
 showMemoryUsage | false | *Includes memory usage statistics in the log entry*
+validateConfig | true | *Warns (never throws) when options would mis-file logs in a log ingester — useJSON:false (not ingested), a dated run with the date mid-filename (filed as a rolling log), or a continuous log with no `[env]` tag. Set false to silence.*
 
 ### JSON Output
 
 When the `useJSON` option is set to `true`, each log entry is output using `JSON.stringify` (with formatting if enabled by `prettyJSON`). The log file is created with a `.jsonl` extension and consists of individual, newline‑separated JSON objects. This format is suitable for processing with tools that support JSON lines.
+
+### Audit records
+
+Audit records are the structured lines a log ingester keys object search and health on. Use `audit()` instead of hand-writing the fields:
+
+```js
+kantan.audit({ Success: true, Item: 'SO-12345', ItemType_ID: 4, App_ID: 'my-app' })
+```
+
+Required: `Success`, `Item` (the object id), `ItemType_ID`. `App_ID` is required for Node-RED apps. The fields land at the top level of the JSONL line (where the reader reads them); extra fields pass through. Missing fields warn (never throw). Batch runs bracket with two `ItemType 16` markers sharing one run id:
+
+```js
+kantan.auditBatchStart(runId)
+// ... per item: kantan.audit({ Success, Item, ItemType_ID }) ...
+kantan.auditBatchEnd(runId, { Success: true })
+```
+
+Two markers = a completed run; only a start = unfinished (not failed). A failed run is one whose finish reports `Success: false`.
 
 ### Use Case
 

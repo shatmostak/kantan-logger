@@ -60,3 +60,146 @@ describe('Kantan Logger', () => {
     expect(parsed.messages).toContain('final message')
   })
 })
+
+describe('config validation (warnOnConfig)', () => {
+  let warn
+  beforeEach(() => {
+    jest.spyOn(fs, 'existsSync').mockReturnValue(false)
+    jest.spyOn(fs, 'mkdirSync').mockImplementation(() => {})
+    warn = jest.spyOn(process.stderr, 'write').mockImplementation(() => true)
+  })
+  afterEach(() => jest.restoreAllMocks())
+  const msgs = () => warn.mock.calls.map(c => String(c[0])).join('\n')
+
+  test('warns when useJSON is false (ingesters read only *.jsonl)', () => {
+    logger.create({ title: 'X', useJSON: false })
+    expect(msgs()).toContain('useJSON:false')
+  })
+  test('warns when a dated run puts the date mid-filename (rolling)', () => {
+    logger.create({ title: 'X', useJSON: true, useDateDirectories: false })
+    expect(msgs()).toContain('rolling')
+  })
+  test('warns when a continuous log has no [env] tag', () => {
+    logger.create({
+      title: 'MyApp',
+      useJSON: true,
+      useDateDirectories: false,
+      useTimeInTitle: false
+    })
+    expect(msgs()).toContain('[env]')
+  })
+  test('silent for a conforming dated logger', () => {
+    logger.create({ title: 'MyApp', useJSON: true })
+    expect(warn).not.toHaveBeenCalled()
+  })
+  test('silent for a conforming continuous logger', () => {
+    logger.create({
+      title: 'MyApp [production]',
+      useJSON: true,
+      useDateDirectories: false,
+      useTimeInTitle: false
+    })
+    expect(warn).not.toHaveBeenCalled()
+  })
+  test('validateConfig:false silences all checks', () => {
+    logger.create({ validateConfig: false })
+    expect(warn).not.toHaveBeenCalled()
+  })
+})
+
+describe('audit()', () => {
+  let append
+  let warn
+  beforeEach(() => {
+    jest.spyOn(fs, 'existsSync').mockReturnValue(false)
+    jest.spyOn(fs, 'mkdirSync').mockImplementation(() => {})
+    append = jest.spyOn(fs, 'appendFileSync').mockImplementation(() => {})
+    warn = jest.spyOn(process.stderr, 'write').mockImplementation(() => true)
+  })
+  afterEach(() => jest.restoreAllMocks())
+  const lastCall = () => append.mock.calls[append.mock.calls.length - 1]
+  const good = () =>
+    logger.create({ title: 'App [test]', useDateDirectories: false, useTimeInTitle: false })
+
+  test('emits Item/ItemType_ID/Success/App_ID at the top level of a .jsonl line', () => {
+    good().audit({
+      Success: true,
+      Item: 'SO-123',
+      ItemType_ID: 4,
+      App_ID: 'app-x'
+    })
+    const [filePath, payload] = lastCall()
+    expect(filePath.endsWith('.jsonl')).toBe(true)
+    const o = JSON.parse(payload)
+    expect(o.Item).toBe('SO-123')
+    expect(o.ItemType_ID).toBe(4)
+    expect(o.Success).toBe(true)
+    expect(o.App_ID).toBe('app-x')
+    expect(o.channel).toBe('App [test]')
+  })
+  test('warns when a required field is missing', () => {
+    good().audit({ Item: 'SO-1' })
+    expect(warn.mock.calls.map(c => String(c[0])).join('\n')).toContain('ItemType_ID')
+  })
+  test('batch markers share the run id at ItemType 16', () => {
+    const l = good()
+    l.auditBatchStart('run-9')
+    l.auditBatchEnd('run-9', { Success: false })
+    const start = JSON.parse(append.mock.calls[0][1])
+    const end = JSON.parse(lastCall()[1])
+    expect(start.ItemType_ID).toBe(16)
+    expect(start.Item).toBe('run-9')
+    expect(end.ItemType_ID).toBe(16)
+    expect(end.Item).toBe('run-9')
+    expect(end.Success).toBe(false)
+  })
+})
+
+describe('reading through the proxy', () => {
+  test('a plain property comes back as its value; a method comes back bound', () => {
+    logger.useJSON = false
+
+    expect(logger.useJSON).toBe(false)
+    expect(typeof logger.logPath).toBe('string')
+    expect(typeof logger.log).toBe('function')
+  })
+})
+
+describe('loaded from an ES module entry, where require.main is undefined', () => {
+  const { execFileSync } = require('child_process')
+  const os = require('os')
+  const { pathToFileURL } = require('url')
+  const kantanUrl = pathToFileURL(path.resolve(__dirname, '../index.js')).href
+  let dir = ''
+
+  beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kantan-esm-')))
+  })
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('loads, and logs beside the entry script', () => {
+    const entry = path.join(dir, 'entry.mjs')
+    fs.writeFileSync(entry, `import kantan from '${kantanUrl}'\nconsole.log(kantan.logPath)\n`)
+
+    const out = execFileSync(process.execPath, [entry], { cwd: os.tmpdir(), encoding: 'utf8' })
+
+    expect(out.trim()).toBe(path.join(dir, 'logs'))
+  })
+
+  test('with no entry script (node -e), logs under the working directory', () => {
+    const out = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import('${kantanUrl}').then(m => console.log(m.default.logPath))`
+      ],
+      { cwd: dir, encoding: 'utf8' }
+    )
+
+    expect(out.trim()).toBe(path.join(dir, 'logs'))
+  })
+})
