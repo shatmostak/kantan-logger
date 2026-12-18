@@ -11,6 +11,50 @@ const dateformat = require('dateformat')
 
 const toStderr = (...args) => process.stderr.write(`${util.format(...args)}\n`)
 
+const DAY_MS = 86400 * 1000
+const MB = 1024 * 1024
+const WEBHOOK_RETRY_BASE_MS = 1000
+
+// A log folder is checked for expired files at most once an hour. Retention is counted in days,
+// and with one logger per request, checking on every create() walked the whole folder each time.
+const PRUNE_INTERVAL_MS = 60 * 60 * 1000
+const lastPruned = new Map() // "<log folder>|<days kept>" -> when it was last checked
+
+// Loggers with asyncWrites whose lines are not all written yet
+const pendingWriters = new Set()
+
+// Joins consecutive lines bound for the same file, keeping their order, so each run is one write
+const groupByFile = entries => entries.reduce((groups, { filePath, payload }) => {
+  const last = groups[groups.length - 1]
+  if (last && last.filePath === filePath) {
+    last.payload += payload
+  } else {
+    groups.push({ filePath, payload })
+  }
+  return groups
+}, [])
+
+// Lines still waiting when the process exits (process.exit(), an uncaught error) are written
+// synchronously here. A write already in progress at that moment can be lost: await flush() first.
+let exitHookInstalled = false
+const installExitHook = () => {
+  if (exitHookInstalled) {
+    return
+  }
+  exitHookInstalled = true
+  process.on('exit', () => {
+    pendingWriters.forEach(writer => {
+      groupByFile(writer.pending.splice(0)).forEach(({ filePath, payload }) => {
+        try {
+          fs.appendFileSync(filePath, payload)
+        } catch (e) {
+          toStderr(`[kantan-logger] could not write ${filePath}: ${e.message}`)
+        }
+      })
+    })
+  })
+}
+
 // Proxy handler enables dynamic log level methods (e.g., logger.custom() -> logger.log())
 const handler = {
   get(target, propKey) {
@@ -36,7 +80,10 @@ class Kantan {
     showMemoryUsage = false,
     echoToConsole = false,
     useJSON = true,
-    validateConfig = true
+    validateConfig = true,
+    minLevel = null,
+    asyncWrites = false,
+    webhookRetries = 0
   } = {}) {
     this.title = title
     this.location = location
@@ -52,9 +99,14 @@ class Kantan {
     this.echoToConsole = echoToConsole
     this.useJSON = useJSON
     this.validateConfig = validateConfig
+    this.minLevel = minLevel
+    this.asyncWrites = asyncWrites
+    this.webhookRetries = webhookRetries
     this.paused = false
     this.queue = []
     this.backQueue = []
+    this.pending = [] // asyncWrites: lines formatted but not yet handed to the file system
+    this.writing = null // asyncWrites: the write in progress
 
     // Initialize timestamps
     this.now = new Date()
@@ -84,9 +136,18 @@ class Kantan {
 
   removeOldLogs() {
     const days = Number.isFinite(this.daysTillDelete) ? Math.max(0, this.daysTillDelete) : 7
-    const cutoffMs = Date.now() - days * 86400 * 1000
+    const now = Date.now()
+    const cutoffMs = now - days * DAY_MS
+
+    // Skip if this folder was checked recently. With daysTillDelete:0 every create() still checks.
+    const key = `${path.resolve(this.logPath)}|${days}`
+    const checked = lastPruned.get(key)
+    if (checked !== undefined && now - checked < Math.min(PRUNE_INTERVAL_MS, days * DAY_MS)) {
+      return
+    }
 
     if (fs.existsSync(this.logPath)) {
+      lastPruned.set(key, now)
       try {
         this.pruneOldEntries(this.logPath, cutoffMs)
       } catch (e) {
@@ -202,12 +263,59 @@ class Kantan {
         ? `${JSON.stringify(logObject, this.getCircularReplacer())}\n`
         : `${logText.replace('\\n"', '": ')}\n`
 
-      fs.appendFileSync(filePath, payload)
+      if (this.asyncWrites) {
+        this.pending.push({ filePath, payload })
+      } else {
+        fs.appendFileSync(filePath, payload)
+      }
 
       if (this.echoToConsole) {
         // eslint-disable-next-line no-console
         console.log(logArgs || logText)
       }
+    }
+    if (this.asyncWrites) {
+      this.scheduleWrite()
+    }
+  }
+
+  // asyncWrites: lines collect in this.pending and are written on a later tick, one write per
+  // file per batch instead of one blocking write per line. Lines logged mid-write go in the next.
+  scheduleWrite() {
+    if (this.writing || !this.pending.length) {
+      return
+    }
+    pendingWriters.add(this)
+    installExitHook()
+    this.writing = new Promise(resolve => {
+      setImmediate(resolve)
+    })
+      .then(() => this.writePending())
+      .finally(() => {
+        this.writing = null
+        if (this.pending.length) {
+          this.scheduleWrite()
+        } else {
+          pendingWriters.delete(this)
+        }
+      })
+  }
+
+  // Writes the waiting lines file by file, in order. A failed write is reported, never thrown.
+  writePending() {
+    const write = ({ filePath, payload }) => {
+      const report = e => toStderr(`[kantan-logger] could not write ${filePath}: ${e.message}`)
+      return fs.promises.appendFile(filePath, payload).catch(report)
+    }
+    return groupByFile(this.pending.splice(0))
+      .reduce((chain, group) => chain.then(() => write(group)), Promise.resolve())
+  }
+
+  // Resolves once every line logged so far is in its file; at once unless asyncWrites is on.
+  async flush() {
+    while (this.writing) {
+      // eslint-disable-next-line no-await-in-loop
+      await this.writing
     }
   }
 
@@ -215,28 +323,38 @@ class Kantan {
   setLogLevels() {
     this.logLevels.forEach(logLevel => {
       this[logLevel] = (...args) => {
-        const levelText = `${logLevel.toUpperCase()}:`
-        const { logTitle, logText } = this.setLogTitleText([levelText, ...args])
-        const logArgs = JSON.parse(JSON.stringify(args))
-        const now = new Date()
-        const timestamp = now.getTime()
-        const logOutput = {
-          logTitle,
-          logText,
-          logLevel,
-          logObject: {
-            level: logLevel,
-            time: this.useJSON ? timestamp : dateformat(new Date(), this.logTextString),
-            channel: this.title,
-            messages: logArgs
-          }
+        const webhookUrl = this.logLevelWebhooks[logLevel]
+        const sendWebhook = Boolean(webhookUrl) && typeof args[0] === 'object'
+        const write = this.shouldWrite(logLevel)
+        if (!write && !sendWebhook) {
+          return
         }
 
-        this.pushToQueue(logOutput)
+        const logArgs = this.copyArgs(args)
 
-        // Send webhook if configured for this log level
-        const webhookUrl = this.logLevelWebhooks[logLevel]
-        if (webhookUrl && typeof args[0] === 'object') {
+        if (write) {
+          const levelText = `${logLevel.toUpperCase()}:`
+          const { logTitle, logText, memoryMB } = this.setLogTitleText([levelText, ...args])
+          const now = new Date()
+          const timestamp = now.getTime()
+          const logOutput = {
+            logTitle,
+            logText,
+            logLevel,
+            logObject: {
+              level: logLevel,
+              time: this.useJSON ? timestamp : dateformat(new Date(), this.logTextString),
+              channel: this.title,
+              ...(memoryMB !== null && { memoryMB }),
+              messages: logArgs
+            }
+          }
+
+          this.pushToQueue(logOutput)
+        }
+
+        // Send webhook if configured for this log level (minLevel does not stop it)
+        if (sendWebhook) {
           const [firstArg, ...rest] = logArgs
           const params = {
             ...firstArg,
@@ -254,23 +372,60 @@ class Kantan {
     })
   }
 
-  // Send HTTP webhook with error handling
-  async webhook(params) {
-    const { level } = params
-    let webhookLog = ''
+  // minLevel follows the order of logLevels: 'warning' writes warning and every level after it.
+  // log() has no level (unlisted method names route to it), so it always writes, as does audit().
+  shouldWrite(logLevel) {
+    if (logLevel === 'log' || this.minLevel === null || this.minLevel === undefined) {
+      return true
+    }
+    const min = this.logLevels.indexOf(this.minLevel)
+    return min < 0 || this.logLevels.indexOf(logLevel) >= min
+  }
+
+  // Plain JSON.stringify. Only when that throws (a circular reference, a BigInt) does it fall back
+  // to the replacer, so output for everything that worked before stays exactly the same.
+  safeStringify(value) {
     try {
-      const response = await axios.post(this.logLevelWebhooks[level], params)
-      webhookLog = `${this.logLevelWebhooks[level]} - '${response.data}'`
+      return JSON.stringify(value)
+    } catch (e) {
+      return JSON.stringify(value, this.getCircularReplacer())
+    }
+  }
+
+  // JSON copy of the log arguments, as written to the file and posted to webhooks
+  copyArgs(args) {
+    return JSON.parse(this.safeStringify(args))
+  }
+
+  // POST params to the level's webhook. Never rejects: resolves with a one-line result.
+  // With webhookRetries, network errors, 429 and 5xx are retried after 1 s, 2 s, 4 s, ...
+  async webhook(params, attempt = 0) {
+    const { level } = params
+    const url = this.logLevelWebhooks[level]
+    try {
+      const response = await axios.post(url, params)
+      return `${url} - '${response.data}'`
     } catch (error) {
       const { status, statusText, data } = error.response || {
         data: error.message,
         statusText: 'Service Unavailable',
         status: 503
       }
+      const retries = Number.isInteger(this.webhookRetries) ? Math.max(0, this.webhookRetries) : 0
+      const retryable = !error.response || status === 429 || status >= 500
+      if (retryable && attempt < retries) {
+        await new Promise(resolve => {
+          setTimeout(resolve, WEBHOOK_RETRY_BASE_MS * 2 ** attempt)
+        })
+        return this.webhook(params, attempt + 1)
+      }
       const errorMessage = data && typeof data === 'string' ? `'${data}' ` : ''
-      webhookLog = `${errorMessage}${statusText} (${status})`
+      const webhookLog = `${errorMessage}${statusText} (${status})`
+      if (this.echoToConsole) {
+        toStderr(`[kantan-logger] webhook to ${url} failed: ${webhookLog}`)
+      }
+      return webhookLog
     }
-    return webhookLog
   }
 
   // Add initial time marker log entry
@@ -296,11 +451,14 @@ class Kantan {
     if (this.useTimeInTitle || !this.title.length) {
       logTitle += ` ${this.dateStamp} ${this.timeStamp}`
     }
-    if (this.showMemoryUsage) {
-      logText += `(${(process.memoryUsage().rss / 8192).toFixed(2)} MB) `
+    const memoryMB = this.showMemoryUsage
+      ? Number((process.memoryUsage().rss / MB).toFixed(2))
+      : null
+    if (memoryMB !== null) {
+      logText += `(${memoryMB.toFixed(2)} MB) `
     }
     logText += this.setLogMessage(logs)
-    return { logText, logTitle }
+    return { logText, logTitle, memoryMB }
   }
 
   // Warn (never throw) when a config will silently mis-file logs in a log ingester that reads
@@ -333,6 +491,12 @@ class Kantan {
     if (!String(this.title).trim()) {
       warn(
         'empty title -> blank "channel" label and an unnamed log file; set a title to identify this stream.'
+      )
+    }
+    const hasMinLevel = this.minLevel !== null && this.minLevel !== undefined
+    if (hasMinLevel && !this.logLevels.includes(this.minLevel)) {
+      warn(
+        `minLevel "${this.minLevel}" is not one of logLevels (${this.logLevels.join(', ')}), so every level is written.`
       )
     }
   }
@@ -370,7 +534,7 @@ class Kantan {
     }
     this.pushToQueue({
       logTitle,
-      logText: `AUDIT: ${JSON.stringify(record)}`,
+      logText: `AUDIT: ${this.safeStringify(record)}`,
       logObject,
       logArgs: [record]
     })
@@ -412,18 +576,20 @@ class Kantan {
     }
   }
 
-  // Handle circular references in JSON serialization
+  // Handle circular references (and BigInt, which JSON.stringify throws on) in JSON serialization
   // eslint-disable-next-line class-methods-use-this
   getCircularReplacer() {
     const seen = new WeakSet()
     return (key, value) => {
+      if (typeof value === 'bigint') {
+        return value.toString()
+      }
       if (typeof value === 'object' && value) {
         if (seen.has(value)) {
-          return
+          return undefined
         }
         seen.add(value)
       }
-      // eslint-disable-next-line consistent-return
       return value
     }
   }

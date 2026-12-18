@@ -1,5 +1,8 @@
 const fs = require('fs')
 const path = require('path')
+const childProcess = require('child_process')
+const { tmpdir } = require('os')
+const axios = require('axios')
 const logger = require('../index')
 
 describe('Kantan Logger', () => {
@@ -201,5 +204,376 @@ describe('loaded from an ES module entry, where require.main is undefined', () =
     )
 
     expect(out.trim()).toBe(path.join(dir, 'logs'))
+  })
+})
+
+// Shared setup for the tests below: no real folders, writes captured, warnings silenced
+const mockFiles = () => {
+  jest.spyOn(fs, 'existsSync').mockReturnValue(false)
+  jest.spyOn(fs, 'mkdirSync').mockImplementation(() => {})
+  jest.spyOn(process.stderr, 'write').mockImplementation(() => true)
+  return jest.spyOn(fs, 'appendFileSync').mockImplementation(() => {})
+}
+const stderrText = () => process.stderr.write.mock.calls.map(c => String(c[0])).join('\n')
+const writtenObjects = append => append.mock.calls.map(c => JSON.parse(c[1]))
+
+describe('showMemoryUsage', () => {
+  afterEach(() => jest.restoreAllMocks())
+
+  test('reports resident memory in MB', () => {
+    const append = mockFiles()
+    jest.spyOn(process, 'memoryUsage').mockReturnValue({ rss: 50 * 1024 * 1024 })
+    const l = logger.create({ title: 'Mem [test]', useJSON: false, showMemoryUsage: true })
+
+    l.info('x')
+
+    expect(append.mock.calls[0][1]).toContain('(50.00 MB)')
+  })
+
+  test('adds memoryMB to JSON lines', () => {
+    const append = mockFiles()
+    jest.spyOn(process, 'memoryUsage').mockReturnValue({ rss: 50.5 * 1024 * 1024 })
+    const l = logger.create({ title: 'Mem [test]', showMemoryUsage: true })
+
+    l.info('x')
+
+    expect(writtenObjects(append)[0].memoryMB).toBe(50.5)
+  })
+
+  test('JSON lines have no memoryMB field when showMemoryUsage is off', () => {
+    const append = mockFiles()
+    const l = logger.create({ title: 'Mem [test]' })
+
+    l.info('x')
+
+    expect(writtenObjects(append)[0]).not.toHaveProperty('memoryMB')
+  })
+})
+
+describe('values a plain JSON copy cannot handle', () => {
+  let append
+  beforeEach(() => {
+    append = mockFiles()
+  })
+  afterEach(() => jest.restoreAllMocks())
+  const l = () => logger.create({ title: 'Values [test]' })
+
+  test('a circular object is logged instead of throwing', () => {
+    const a = { name: 'a' }
+    a.self = a
+
+    expect(() => l().info(a)).not.toThrow()
+    const [o] = writtenObjects(append)
+    expect(o.messages[0].name).toBe('a')
+    expect(o.messages[0].self).toBeUndefined()
+  })
+
+  test('a circular audit record is logged instead of throwing', () => {
+    const record = { Success: true, Item: 'SO-1', ItemType_ID: 4 }
+    record.self = record
+
+    expect(() => l().audit(record)).not.toThrow()
+    expect(writtenObjects(append)[0].Item).toBe('SO-1')
+  })
+
+  test('a BigInt is logged as a string', () => {
+    l().info({ n: 10n })
+
+    expect(writtenObjects(append)[0].messages[0].n).toBe('10')
+  })
+
+  test('an object passed twice (not circular) is still written twice', () => {
+    const o = { id: 1 }
+
+    l().info(o, o)
+
+    expect(writtenObjects(append)[0].messages).toEqual([{ id: 1 }, { id: 1 }])
+  })
+})
+
+describe('minLevel', () => {
+  let append
+  beforeEach(() => {
+    append = mockFiles()
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  test('writes the named level and every level listed after it', () => {
+    const l = logger.create({ title: 'Min [test]', minLevel: 'warning' })
+
+    l.success('s')
+    l.verbose('v')
+    l.info('i')
+    l.warning('w')
+    l.error('e')
+
+    expect(writtenObjects(append).map(o => o.level)).toEqual(['warning', 'error'])
+  })
+
+  test('log(), unlisted names and audit() always write', () => {
+    const l = logger.create({ title: 'Min [test]', minLevel: 'error' })
+
+    l.log('plain')
+    l.notALevel('routed to log')
+    l.audit({ Success: true, Item: 'SO-1', ItemType_ID: 4 })
+
+    expect(writtenObjects(append).map(o => o.level)).toEqual(['log', 'log', 'audit'])
+  })
+
+  test('without minLevel every level writes', () => {
+    const l = logger.create({ title: 'Min [test]' })
+
+    l.verbose('v')
+    l.error('e')
+
+    expect(append).toHaveBeenCalledTimes(2)
+  })
+
+  test('a level below minLevel still sends its webhook', () => {
+    const post = jest.spyOn(axios, 'post').mockResolvedValue({ data: 'ok' })
+    const l = logger.create({
+      title: 'Min [test]',
+      minLevel: 'error',
+      logLevelWebhooks: { info: 'http://hook.test/info' }
+    })
+
+    l.info({ id: 1 }, 'msg')
+
+    expect(append).not.toHaveBeenCalled()
+    expect(post).toHaveBeenCalledWith(
+      'http://hook.test/info',
+      expect.objectContaining({ id: 1, level: 'info', message: 'msg' })
+    )
+  })
+
+  test('warns about a minLevel that is not one of logLevels, and writes everything', () => {
+    const l = logger.create({ title: 'Min [test]', minLevel: 'loud' })
+
+    l.verbose('v')
+
+    expect(stderrText()).toContain('minLevel "loud"')
+    expect(append).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('pruning old logs', () => {
+  let prune
+  beforeEach(() => {
+    mockFiles()
+    fs.existsSync.mockReturnValue(true)
+    prune = jest
+      .spyOn(Object.getPrototypeOf(logger), 'pruneOldEntries')
+      .mockImplementation(() => {})
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  test('checks a log folder at most once an hour', () => {
+    const now = Date.now()
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now)
+    const options = { title: 'Prune [test]', directory: `prune-${now}-hourly` }
+
+    logger.create(options)
+    logger.create(options)
+    expect(prune).toHaveBeenCalledTimes(1)
+
+    clock.mockReturnValue(now + 60 * 60 * 1000)
+    logger.create(options)
+    expect(prune).toHaveBeenCalledTimes(2)
+  })
+
+  test('with daysTillDelete: 0 it checks on every create()', () => {
+    const options = { title: 'Prune [test]', directory: `prune-${Date.now()}-zero`, daysTillDelete: 0 }
+
+    logger.create(options)
+    logger.create(options)
+
+    expect(prune).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('asyncWrites', () => {
+  let appendSync
+  let appendAsync
+  beforeEach(() => {
+    appendSync = mockFiles()
+    appendAsync = jest.spyOn(fs.promises, 'appendFile').mockResolvedValue()
+  })
+  afterEach(() => jest.restoreAllMocks())
+  const l = () => logger.create({ title: 'Async [test]', asyncWrites: true })
+  const messagesIn = payload => payload.trim().split('\n').map(line => JSON.parse(line).messages[0])
+
+  test('writes on a later tick, one write per file, in order', async () => {
+    const log = l()
+    log.info('one')
+    log.info('two')
+    log.info('three')
+
+    expect(appendSync).not.toHaveBeenCalled()
+    expect(appendAsync).not.toHaveBeenCalled()
+
+    await log.flush()
+
+    expect(appendAsync).toHaveBeenCalledTimes(1)
+    expect(messagesIn(appendAsync.mock.calls[0][1])).toEqual(['one', 'two', 'three'])
+  })
+
+  test('lines logged during a write go in the next write', async () => {
+    let finishFirst
+    appendAsync.mockImplementationOnce(
+      () => new Promise(resolve => {
+        finishFirst = resolve
+      })
+    )
+    const log = l()
+
+    log.info('one')
+    await new Promise(setImmediate)
+    expect(appendAsync).toHaveBeenCalledTimes(1)
+
+    log.info('two')
+    finishFirst()
+    await log.flush()
+
+    expect(appendAsync).toHaveBeenCalledTimes(2)
+    expect(messagesIn(appendAsync.mock.calls[1][1])).toEqual(['two'])
+  })
+
+  test('a failed write is reported on stderr, not thrown', async () => {
+    appendAsync.mockRejectedValue(new Error('disk full'))
+    const log = l()
+
+    log.info('x')
+
+    await expect(log.flush()).resolves.toBeUndefined()
+    expect(stderrText()).toContain('disk full')
+  })
+
+  test('flush() resolves at once without asyncWrites', async () => {
+    const log = logger.create({ title: 'Sync [test]' })
+
+    log.info('x')
+
+    expect(appendSync).toHaveBeenCalledTimes(1)
+    await expect(log.flush()).resolves.toBeUndefined()
+  })
+})
+
+describe('asyncWrites when the process ends right after logging', () => {
+  const kantanPath = path.resolve(__dirname, '../index.js')
+  let dir = ''
+
+  beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'kantan-exit-')))
+  })
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  test.each([
+    ['process.exit()', 'process.exit(0)'],
+    ['an uncaught error', "throw new Error('boom')"]
+  ])('lines still waiting are written on %s', (name, ending) => {
+    const entry = path.join(dir, 'entry.js')
+    fs.writeFileSync(
+      entry,
+      [
+        `const kantan = require(${JSON.stringify(kantanPath)})`,
+        "const options = { title: 'Exit [test]', useDateDirectories: false, useTimeInTitle: false }",
+        'const l = kantan.create({ ...options, asyncWrites: true })',
+        "l.info('one')",
+        "l.info('two')",
+        "l.info('three')",
+        ending
+      ].join('\n')
+    )
+
+    try {
+      childProcess.execFileSync(process.execPath, [entry], { cwd: dir, stdio: 'pipe' })
+    } catch (e) {
+      // the uncaught-error case exits non-zero
+    }
+
+    const written = fs.readFileSync(path.join(dir, 'logs', 'Exit [test].jsonl'), 'utf8')
+    const messages = written.trim().split('\n').map(line => JSON.parse(line).messages[0])
+    expect(messages).toEqual(['one', 'two', 'three'])
+  })
+})
+
+describe('webhookRetries', () => {
+  let post
+  beforeEach(() => {
+    jest.useFakeTimers()
+    mockFiles()
+    post = jest.spyOn(axios, 'post')
+  })
+  afterEach(() => {
+    jest.useRealTimers()
+    jest.restoreAllMocks()
+  })
+  const hook = webhookRetries => logger.create({
+    title: 'Hook [test]',
+    logLevelWebhooks: { error: 'http://hook.test/error' },
+    webhookRetries
+  })
+  const httpError = status => Object.assign(new Error(`HTTP ${status}`), {
+    response: { status, statusText: `Status ${status}`, data: '' }
+  })
+
+  test('retries a 503 after 1 s then 2 s, then succeeds', async () => {
+    post
+      .mockRejectedValueOnce(httpError(503))
+      .mockRejectedValueOnce(httpError(503))
+      .mockResolvedValue({ data: 'ok' })
+
+    const result = hook(3).webhook({ level: 'error' })
+    await jest.advanceTimersByTimeAsync(999)
+    expect(post).toHaveBeenCalledTimes(1)
+    await jest.advanceTimersByTimeAsync(1 + 2000)
+
+    await expect(result).resolves.toContain("'ok'")
+    expect(post).toHaveBeenCalledTimes(3)
+  })
+
+  test('retries a network error (no response)', async () => {
+    post.mockRejectedValueOnce(new Error('ECONNREFUSED')).mockResolvedValue({ data: 'ok' })
+
+    const result = hook(1).webhook({ level: 'error' })
+    await jest.advanceTimersByTimeAsync(1000)
+
+    await expect(result).resolves.toContain("'ok'")
+    expect(post).toHaveBeenCalledTimes(2)
+  })
+
+  test('does not retry a 400', async () => {
+    post.mockRejectedValue(httpError(400))
+
+    const result = await hook(3).webhook({ level: 'error' })
+
+    expect(result).toContain('(400)')
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  test('by default a failure is not retried', async () => {
+    post.mockRejectedValue(httpError(503))
+
+    const result = await hook(undefined).webhook({ level: 'error' })
+
+    expect(result).toContain('(503)')
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  test('the final failure is reported on stderr when echoToConsole is on', async () => {
+    post.mockRejectedValue(httpError(400))
+    const l = logger.create({
+      title: 'Hook [test]',
+      echoToConsole: true,
+      logLevelWebhooks: { error: 'http://hook.test/error' }
+    })
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+
+    await l.webhook({ level: 'error' })
+
+    expect(stderrText()).toContain('webhook to http://hook.test/error failed')
   })
 })
